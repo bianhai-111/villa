@@ -180,9 +180,9 @@ public:
             for (const auto& c : p.channels) {
                 if constexpr (std::is_same_v<T, Gamma>) encode(s, c.key, false);
                 if constexpr (std::is_same_v<T, MedianFilter>) {
-                    // A lone exact 2D size-3 median selects directly on the floats: same median,
+                    // A lone exact size-3 median selects directly on the floats: same median,
                     // without encoding and decoding a palette that nothing else would use.
-                    const bool direct = single_ && c.values[0] == 3 && !t.quantize && s.at(c.key).array.shape.size() == 3;
+                    const bool direct = single_ && c.values[0] == 3 && !t.quantize;
                     if (c.values[0] != 1 && !direct) encode(s, c.key, t.quantize, c.channel);
                 }
                 auto found = fields_.find(c.key);

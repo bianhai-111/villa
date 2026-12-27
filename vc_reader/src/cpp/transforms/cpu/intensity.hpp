@@ -298,6 +298,75 @@ inline bool encode_median_palette(const Values& v, std::vector<std::uint8_t>& co
 }
 
 // Exact rank selection shared by ordinary and compact images.
+template<class H, std::size_t StaticK, class Output, class Values>
+inline void median_rank_perreault(const std::uint8_t* codes, Output& v, const Values& values,
+                                  std::size_t nz, std::size_t ny, std::size_t nx, std::size_t kz_rt, std::size_t k_rt,
+                                  const std::vector<std::size_t>& iz, const std::vector<std::size_t>& iy,
+                                  const std::vector<std::size_t>& ix) {
+    const std::size_t k = StaticK ? StaticK : k_rt;
+    const std::size_t kz = (StaticK && kz_rt > 1) ? StaticK : kz_rt;
+    const std::size_t middle = kz * k * k / 2;
+    std::vector<std::uint8_t> pencils(nx * 256);
+    std::vector<std::uint8_t> pcoarse(nx * 16);
+    alignas(32) std::array<H, 256> fine{};
+    alignas(32) std::array<H, 16> coarse{};
+    std::array<int, 16> last_x{};
+    std::array<const std::uint8_t*, 16> rl{}, re{};
+    for (std::size_t z = 0; z < nz; ++z) {
+        std::memset(pencils.data(), 0, pencils.size());
+        std::memset(pcoarse.data(), 0, pcoarse.size());
+        for (std::size_t dz = 0; dz < kz; ++dz) {
+            const std::size_t zoff = iz[z * kz + dz];
+            for (std::size_t dy = 0; dy < k; ++dy) {
+                const std::uint8_t* row = codes + zoff + iy[dy];
+                for (std::size_t x = 0; x < nx; ++x) {
+                    const auto c = row[x];
+                    ++pencils[x * 256 + c];
+                    ++pcoarse[x * 16 + (c >> 4)];
+                }
+            }
+        }
+        for (std::size_t y = 0; y < ny; ++y) {
+            coarse.fill(0);
+            last_x.fill(-1);
+            for (std::size_t dx = 0; dx < k; ++dx)
+                median_detail::hist16_add(coarse.data(), pcoarse.data() + ix[dx] * 16);
+            const std::size_t row_base = (z * ny + y) * nx;
+            for (std::size_t x = 0; x < nx; ++x) {
+                const auto [g16, acc] = median_detail::find16_tree(coarse.data(), middle);
+                H* fg = fine.data() + (g16 << 4);
+                median_detail::sync_fine_slice(fg, last_x[g16], x, k, ix.data(), pencils.data(), g16);
+                const auto [sub, acc2] = median_detail::find16_tree(fg, middle - acc);
+                (void)acc2;
+                v[row_base + x] = values[(g16 << 4) + sub];
+                if (x + 1 == nx) break;
+                const std::size_t leave = ix[x * k], enter = ix[(x + 1) * k + k - 1];
+                if (leave != enter)
+                    median_detail::hist16_slide(coarse.data(), pcoarse.data() + leave * 16, pcoarse.data() + enter * 16);
+            }
+            if (y + 1 < ny) {
+                const std::size_t y_leave = iy[y * k], y_enter = iy[(y + 1) * k + k - 1];
+                if (y_leave != y_enter) {
+                    for (std::size_t dz = 0; dz < kz; ++dz) {
+                        const std::size_t zoff = iz[z * kz + dz];
+                        rl[dz] = codes + zoff + y_leave;
+                        re[dz] = codes + zoff + y_enter;
+                    }
+                    for (std::size_t x = 0; x < nx; ++x) {
+                        std::uint8_t* __restrict px = pencils.data() + x * 256;
+                        std::uint8_t* __restrict pc = pcoarse.data() + x * 16;
+                        for (std::size_t dz = 0; dz < kz; ++dz) {
+                            const auto cl = rl[dz][x], ce = re[dz][x];
+                            --px[cl]; --pc[cl >> 4];
+                            ++px[ce]; ++pc[ce >> 4];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template<class Output, class Values>
 inline void median_rank_filter(const std::uint8_t* codes, Output& v, const Values& values,
                                const Grid& g, std::size_t k, const std::vector<std::size_t>& iz,
@@ -311,6 +380,16 @@ inline void median_rank_filter(const std::uint8_t* codes, Output& v, const Value
     const auto dim = g.shape.size(), nz = dim == 3 ? g.shape[0] : 1;
     const auto ny = g.shape[dim - 2], nx = g.shape.back(), kz = dim == 3 ? k : 1;
     const auto middle = kz * k * k / 2;
+
+    // Lazy two-level Perreault-Hebert with 4-level reduction tree for large kernels where
+    // direct 2*kz*k incremental updates exceed the histogram cost:
+    // 3D: k in [9, 15] (2*k^2 >= 162 updates/voxel; pencil mass k^2 <= 225 fits uint8_t).
+    // 2D: k in [13, 63] (column mass k <= 63 fits uint8_t).
+    if ((dim == 3 && k >= 9 && k <= 15) || (dim == 2 && k >= 13 && k <= 63)) {
+        median_rank_perreault<std::uint16_t, 0>(codes, v, values, nz, ny, nx, kz, k, iz, iy, ix);
+        return;
+    }
+
     for (std::size_t z = 0; z < nz; ++z) for (std::size_t y = 0; y < ny; ++y) {
         std::array<std::uint32_t, palette_limit> counts{};
         for (std::size_t dz = 0; dz < kz; ++dz) for (std::size_t dy = 0; dy < k; ++dy) {
@@ -358,6 +437,191 @@ inline void median_rank_filter(const std::uint8_t* codes, Output& v, const Value
     }
 }
 
+// Exact bit-identical median for high-cardinality continuous floating volumes (k in [4, 15] in 3D,
+// k in [5, 63] in 2D): monotonic 256-quantile bucketing + lazy 16+16 Perreault histogram +
+// L1-resident transposed column slabs with per-column count pruning.
+template<class H, std::size_t StaticK, class T>
+inline void median_quantile_perreault(const T* src, const std::uint8_t* codes, T* dst,
+                                      const std::array<T, 256>& bmin, const std::array<T, 256>& bmax,
+                                      std::size_t nz, std::size_t ny, std::size_t nx, std::size_t kz_rt, std::size_t k_rt,
+                                      const std::vector<std::size_t>& iz, const std::vector<std::size_t>& iy,
+                                      const std::vector<std::size_t>& ix) {
+    const std::size_t k = StaticK ? StaticK : k_rt;
+    const std::size_t kz = (StaticK && kz_rt > 1) ? StaticK : kz_rt;
+    const std::size_t kk = kz * k;
+    const std::size_t middle = kk * k / 2;
+    std::vector<std::uint8_t> pencils(nx * 256);
+    std::vector<std::uint8_t> pcoarse(nx * 16);
+    std::vector<std::uint8_t> cslab(nx * kk);
+    std::vector<T> sslab(nx * kk);
+    alignas(32) std::array<H, 256> fine{};
+    alignas(32) std::array<H, 16> coarse{};
+    std::array<int, 16> last_x{};
+    std::vector<T> cand(kk * k);
+    std::array<const std::uint8_t*, 16> rl{}, re{};
+    std::array<const T*, 16> se{};
+
+    for (std::size_t z = 0; z < nz; ++z) {
+        std::memset(pencils.data(), 0, pencils.size());
+        std::memset(pcoarse.data(), 0, pcoarse.size());
+        for (std::size_t dy = 0; dy < k; ++dy) {
+            const std::size_t yoff = iy[dy];
+            for (std::size_t dz = 0; dz < kz; ++dz) {
+                const std::size_t off = iz[z * kz + dz] + yoff;
+                const std::uint8_t* cr = codes + off;
+                const T* sr = src + off;
+                const std::size_t slot = dy * kz + dz;
+                for (std::size_t x = 0; x < nx; ++x) {
+                    const auto c = cr[x];
+                    ++pencils[x * 256 + c];
+                    ++pcoarse[x * 16 + (c >> 4)];
+                    cslab[x * kk + slot] = c;
+                    sslab[x * kk + slot] = sr[x];
+                }
+            }
+        }
+        std::size_t replace_dy = 0;
+        for (std::size_t y = 0; y < ny; ++y) {
+            coarse.fill(0);
+            last_x.fill(-1);
+            for (std::size_t dx = 0; dx < k; ++dx)
+                median_detail::hist16_add(coarse.data(), pcoarse.data() + ix[dx] * 16);
+            T* __restrict orow = dst + (z * ny + y) * nx;
+            for (std::size_t x = 0; x < nx; ++x) {
+                const auto [g16, acc] = median_detail::find16_tree(coarse.data(), middle);
+                H* fg = fine.data() + (g16 << 4);
+                median_detail::sync_fine_slice(fg, last_x[g16], x, k, ix.data(), pencils.data(), g16);
+                const auto [sub, acc2] = median_detail::find16_tree(fg, middle - acc);
+                const std::size_t bin = (g16 << 4) + sub;
+                T ans;
+                if (bmin[bin] == bmax[bin]) {
+                    ans = bmin[bin];
+                } else {
+                    const std::size_t cnt = fg[sub];
+                    const std::size_t target = (middle - acc) - acc2;
+                    const std::uint8_t btarget = std::uint8_t(bin);
+                    std::size_t found = 0;
+                    for (std::size_t dx = 0; dx < k && found < cnt; ++dx) {
+                        const std::size_t col = ix[x * k + dx];
+                        std::size_t need = pencils[col * 256 + bin];
+                        if (need == 0) continue;
+                        const std::uint8_t* __restrict cs = cslab.data() + col * kk;
+                        const T* __restrict ss = sslab.data() + col * kk;
+                        for (std::size_t j = 0; j < kk; ++j) {
+                            if (cs[j] == btarget) {
+                                cand[found++] = ss[j];
+                                if (--need == 0) break;
+                            }
+                        }
+                    }
+                    if (cnt == 1) {
+                        ans = cand[0];
+                    } else if (cnt == 2) {
+                        ans = (target == 0) ? median_detail::lesser(cand[0], cand[1])
+                                            : median_detail::greater(cand[0], cand[1]);
+                    } else if (cnt == 3) {
+                        T a = cand[0], b = cand[1], c = cand[2];
+                        median_detail::sort3_in(a, b, c);
+                        ans = (target == 0) ? a : (target == 1 ? b : c);
+                    } else {
+                        std::nth_element(cand.begin(), cand.begin() + std::ptrdiff_t(target), cand.begin() + std::ptrdiff_t(cnt));
+                        ans = cand[target];
+                    }
+                }
+                orow[x] = ans;
+                if (x + 1 == nx) break;
+                const std::size_t leave = ix[x * k], enter = ix[(x + 1) * k + k - 1];
+                if (leave != enter)
+                    median_detail::hist16_slide(coarse.data(), pcoarse.data() + leave * 16, pcoarse.data() + enter * 16);
+            }
+            if (y + 1 < ny) {
+                const std::size_t y_leave = iy[y * k], y_enter = iy[(y + 1) * k + k - 1];
+                const std::size_t slot0 = replace_dy * kz;
+                if (++replace_dy == k) replace_dy = 0;
+                if (y_leave != y_enter) {
+                    for (std::size_t dz = 0; dz < kz; ++dz) {
+                        const std::size_t zoff = iz[z * kz + dz];
+                        rl[dz] = codes + zoff + y_leave;
+                        re[dz] = codes + zoff + y_enter;
+                        se[dz] = src + zoff + y_enter;
+                    }
+                    for (std::size_t x = 0; x < nx; ++x) {
+                        std::uint8_t* px = pencils.data() + x * 256;
+                        std::uint8_t* pc = pcoarse.data() + x * 16;
+                        std::uint8_t* cs = cslab.data() + x * kk + slot0;
+                        T* ss = sslab.data() + x * kk + slot0;
+                        for (std::size_t dz = 0; dz < kz; ++dz) {
+                            const auto cl = rl[dz][x], ce = re[dz][x];
+                            --px[cl]; --pc[cl >> 4];
+                            ++px[ce]; ++pc[ce >> 4];
+                            cs[dz] = ce;
+                            ss[dz] = se[dz][x];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class T>
+inline bool median_quantile_exact(std::vector<T>& v, const Grid& g, std::size_t k,
+                                  const std::vector<std::size_t>& iz, const std::vector<std::size_t>& iy,
+                                  const std::vector<std::size_t>& ix) {
+    const auto dim = g.shape.size();
+    if (!((dim == 3 && k >= 4 && k <= 15) || (dim == 2 && k >= 5 && k <= 63))) return false;
+    if (v.size() < 256) return false;
+    if (median_detail::mixed_zeros(v.data(), v.size())) return false;
+    if (!std::all_of(v.begin(), v.end(), [](T x) { return std::isfinite(x); })) return false;
+
+    const std::size_t n = v.size();
+    const std::size_t nsamp = std::min<std::size_t>(8192, n);
+    std::vector<T> samp(nsamp);
+    const std::size_t step = n / nsamp;
+    for (std::size_t i = 0; i < nsamp; ++i) samp[i] = v[i * step];
+    std::sort(samp.begin(), samp.end());
+
+    std::array<T, 255> split{};
+    split.fill(std::numeric_limits<T>::infinity());
+    std::size_t m = 0;
+    for (std::size_t q = 1; q <= 255; ++q) {
+        const T val = samp[(q * nsamp) / 256];
+        if (m == 0 || val > split[m - 1]) split[m++] = val;
+    }
+
+    std::vector<std::uint8_t> codes(n);
+    std::array<T, 256> bmin{}, bmax{};
+    std::array<bool, 256> bseen{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const T x = v[i];
+        std::size_t lo = 0;
+        lo += (x > split[lo + 127]) ? 128 : 0;
+        lo += (x > split[lo + 63])  ? 64  : 0;
+        lo += (x > split[lo + 31])  ? 32  : 0;
+        lo += (x > split[lo + 15])  ? 16  : 0;
+        lo += (x > split[lo + 7])   ? 8   : 0;
+        lo += (x > split[lo + 3])   ? 4   : 0;
+        lo += (x > split[lo + 1])   ? 2   : 0;
+        lo += (x > split[lo])       ? 1   : 0;
+        codes[i] = std::uint8_t(lo);
+        if (!bseen[lo]) { bseen[lo] = true; bmin[lo] = bmax[lo] = x; }
+        else { if (x < bmin[lo]) bmin[lo] = x; if (x > bmax[lo]) bmax[lo] = x; }
+    }
+
+    const auto src = v;
+    const auto nz = dim == 3 ? g.shape[0] : 1;
+    const auto ny = g.shape[dim - 2], nx = g.shape.back(), kz = dim == 3 ? k : 1;
+    if (dim == 3 && k == 5)
+        median_quantile_perreault<std::uint8_t, 5>(src.data(), codes.data(), v.data(), bmin, bmax, nz, ny, nx, 5, 5, iz, iy, ix);
+    else if (dim == 3 && k == 7)
+        median_quantile_perreault<std::uint16_t, 7>(src.data(), codes.data(), v.data(), bmin, bmax, nz, ny, nx, 7, 7, iz, iy, ix);
+    else if (kz * k * k <= 255)
+        median_quantile_perreault<std::uint8_t, 0>(src.data(), codes.data(), v.data(), bmin, bmax, nz, ny, nx, kz, k, iz, iy, ix);
+    else
+        median_quantile_perreault<std::uint16_t, 0>(src.data(), codes.data(), v.data(), bmin, bmax, nz, ny, nx, kz, k, iz, iy, ix);
+    return true;
+}
+
 inline std::vector<std::size_t> median_indices(std::size_t n, std::size_t width, std::size_t stride) {
     std::vector<std::size_t> result(n * width);
     for (std::size_t x = 0; x < n; ++x) for (std::size_t j = 0; j < width; ++j)
@@ -385,13 +649,12 @@ inline void channel_apply(const MedianFilter& t, std::vector<T>& v, const Grid& 
     const auto nz = dim == 3 ? g.shape[0] : 1, ny = g.shape[dim - 2], nx = g.shape.back();
     const auto kz = dim == 3 ? k : 1;
     auto iz = median_indices(nz, kz, ny * nx), iy = median_indices(ny, k, nx), ix = median_indices(nx, k, 1);
-    // 2D size 3 selects directly on the values: the palette's per-voxel encoding costs more than
-    // the 9-input selector (in 3D the byte network over 27 inputs wins). Both give the exact
-    // median, and non-finite values already took this path.
+    // Size 3 selects directly on the values (both 2D and 3D separable networks avoid palette encode/decode).
     // Quantization changes values, so it keeps the palette.
-    if (dim == 2 && k == 3 && !t.quantize && median_detail::median3(v, g, iz, iy, ix)) return;
+    if (k == 3 && !t.quantize && median_detail::median3(v, g, iz, iy, ix)) return;
     if (median_histogram(v, g, k, iz, iy, ix, t.quantize)) return;
     if (k == 3 && median_detail::median3(v, g, iz, iy, ix)) return;
+    if (median_quantile_exact(v, g, k, iz, iy, ix)) return;
     auto src = v;
     std::vector<T> values(kz * k * k);
     for (std::size_t z = 0; z < nz; ++z) for (std::size_t y = 0; y < ny; ++y)
@@ -555,11 +818,31 @@ Parameters sample(const T& t, const Sample& s, Random& r) {
     }
     return result;
 }
-// 2D float32 size-3 median read straight from the (possibly borrowed) input and written once:
-// the same selection as channel_apply's median3 path, without its copies. False when that
+// 2D or 3D float32 size-3 median read straight from the (possibly borrowed) input and written once:
+// the same selection as channel_apply's median3 path, without extra volume copies. False when that
 // path does not apply (mixed signed zeros keep the general selector).
 inline bool median3_plane_direct(const MedianFilter& t, Array& a, const Grid& g, const ChannelPlan& c) {
-    if (a.kind != 'f' || a.bytes != 4 || g.shape.size() != 2 || c.values[0] != 3 || t.quantize) return false;
+    if (a.kind != 'f' || a.bytes != 4 || c.values[0] != 3 || t.quantize) return false;
+    if (g.shape.size() == 3) {
+        const auto nz = g.shape[0], ny = g.shape[1], nx = g.shape[2];
+        const auto iz = median_indices(nz, 3, ny * nx), iy = median_indices(ny, 3, nx), ix = median_indices(nx, 3, 1);
+        const auto identity = [](float value) { return value; };
+        if (a.shape[0] == 1 && a.borrowed && !a.writable) {
+            const auto* input = static_cast<const float*>(std::as_const(a).data());
+            if (median_detail::mixed_zeros(input, g.size)) return false;
+            auto* output = static_cast<float*>(a.fresh());
+            std::span<float> values(output, g.size);
+            median_detail::median27_volume(input, values, nz, ny, nx, iz, iy, ix, identity);
+            return true;
+        }
+        auto* data = static_cast<float*>(a.data()) + c.channel * g.size;
+        if (median_detail::mixed_zeros(data, g.size)) return false;
+        std::vector<float> out(g.size);
+        median_detail::median27_volume(data, out, nz, ny, nx, iz, iy, ix, identity);
+        std::copy(out.begin(), out.end(), data);
+        return true;
+    }
+    if (g.shape.size() != 2) return false;
     const auto ny = g.shape[0], nx = g.shape[1];
     const auto iy = median_indices(ny, 3, nx), ix = median_indices(nx, 3, 1);
     const auto identity = [](float value) { return value; };
