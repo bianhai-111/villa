@@ -239,6 +239,624 @@ inline bool geometry_float32(const Parameters& p, const Shape& input) {
     }
     return true;
 }
+namespace spatial_detail {
+template<class T> inline bool all_finite(const T* values, std::size_t n) {
+    if constexpr (std::is_same_v<T, float>) {
+        std::uint32_t bad = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            bad |= std::uint32_t((std::bit_cast<std::uint32_t>(values[i]) & 0x7f800000u) == 0x7f800000u);
+        return bad == 0;
+    } else if constexpr (std::is_same_v<T, double>) {
+        std::uint64_t bad = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            bad |= std::uint64_t((std::bit_cast<std::uint64_t>(values[i]) & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000));
+        return bad == 0;
+    } else {
+        return true;
+    }
+}
+template<class Real> inline bool affine_coords_finite(const Parameters& p, std::size_t d) {
+    double max_dim = 0;
+    for (std::size_t a = 0; a < d; ++a) max_dim = std::max(max_dim, double(p.shape[a]));
+    const double lim = double(std::numeric_limits<Real>::max()) / 16.0;
+    for (std::size_t a = 0; a < d; ++a) {
+        if (!std::isfinite(p.offset[a])) return false;
+        double bound = std::abs(p.offset[a]);
+        for (std::size_t b = 0; b < d; ++b) {
+            if (!std::isfinite(p.matrix[a * d + b])) return false;
+            bound += std::abs(p.matrix[a * d + b]) * max_dim;
+        }
+        if (!(bound < lim)) return false;
+    }
+    return true;
+}
+template<class Real, class T> VCR_TARGET_CLONES inline void affine_3d_nearest_interior_1c(
+    const T* __restrict source, T* __restrict dst_row, std::size_t in_b, std::size_t in_e,
+    std::size_t s0, std::size_t s1, Real b0, Real b1, Real b2,
+    Real m0, Real m1, Real m2, Real o0, Real o1, Real o2, int nmode) {
+    if (nmode == 2) {
+        for (std::size_t x = in_b; x < in_e; ++x) {
+            const Real rx = Real(x);
+            const std::size_t i0 = std::size_t(std::floor((b0 + m0 * rx) + o0));
+            const std::size_t i1 = std::size_t(std::floor((b1 + m1 * rx) + o1));
+            const std::size_t i2 = std::size_t(std::floor((b2 + m2 * rx) + o2));
+            dst_row[x] = source[i0 * s0 + i1 * s1 + i2];
+        }
+    } else {
+        for (std::size_t x = in_b; x < in_e; ++x) {
+            const Real rx = Real(x);
+            const Real q0 = (b0 + m0 * rx) + o0;
+            const Real q1 = (b1 + m1 * rx) + o1;
+            const Real q2 = (b2 + m2 * rx) + o2;
+            const Real fl0 = std::floor(q0), fl1 = std::floor(q1), fl2 = std::floor(q2);
+            const std::size_t i0 = std::size_t(fl0) + std::size_t(vcr::nearest_rounds_up(q0 - fl0));
+            const std::size_t i1 = std::size_t(fl1) + std::size_t(vcr::nearest_rounds_up(q1 - fl1));
+            const std::size_t i2 = std::size_t(fl2) + std::size_t(vcr::nearest_rounds_up(q2 - fl2));
+            dst_row[x] = source[i0 * s0 + i1 * s1 + i2];
+        }
+    }
+}
+template<class Real, class T> VCR_TARGET_CLONES inline void affine_2d_nearest_interior_1c(
+    const T* __restrict source, T* __restrict dst_row, std::size_t in_b, std::size_t in_e,
+    std::size_t s0, Real b0, Real b1, Real m0, Real m1, Real o0, Real o1, int nmode) {
+    if (nmode == 2) {
+        for (std::size_t x = in_b; x < in_e; ++x) {
+            const Real rx = Real(x);
+            const std::size_t i0 = std::size_t(std::floor((b0 + m0 * rx) + o0));
+            const std::size_t i1 = std::size_t(std::floor((b1 + m1 * rx) + o1));
+            dst_row[x] = source[i0 * s0 + i1];
+        }
+    } else {
+        for (std::size_t x = in_b; x < in_e; ++x) {
+            const Real rx = Real(x);
+            const Real q0 = (b0 + m0 * rx) + o0;
+            const Real q1 = (b1 + m1 * rx) + o1;
+            const Real fl0 = std::floor(q0), fl1 = std::floor(q1);
+            const std::size_t i0 = std::size_t(fl0) + std::size_t(vcr::nearest_rounds_up(q0 - fl0));
+            const std::size_t i1 = std::size_t(fl1) + std::size_t(vcr::nearest_rounds_up(q1 - fl1));
+            dst_row[x] = source[i0 * s0 + i1];
+        }
+    }
+}
+template<class Real, bool Border, class T> VCR_TARGET_CLONES inline void affine_3d_linear_interior_1c(
+    const T* __restrict source, T* __restrict dst_row, std::size_t in_b, std::size_t in_e,
+    std::size_t s0, std::size_t s1, Real b0, Real b1, Real b2,
+    Real m0, Real m1, Real m2, Real o0, Real o1, Real o2,
+    const Grid& input, double fill) {
+    for (std::size_t x = in_b; x < in_e; ++x) {
+        const Real rx = Real(x);
+        const Real q0 = (b0 + m0 * rx) + o0;
+        const Real q1 = (b1 + m1 * rx) + o1;
+        const Real q2 = (b2 + m2 * rx) + o2;
+        const Real fl0 = std::floor(q0), fl1 = std::floor(q1), fl2 = std::floor(q2);
+        const Real f0 = q0 - fl0, f1 = q1 - fl1, f2 = q2 - fl2;
+        const Real g0 = Real(1) - f0, g1 = Real(1) - f1, g2 = Real(1) - f2;
+        const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+        const T* p00 = source + std::size_t(fl0) * s0 + std::size_t(fl1) * s1 + std::size_t(fl2);
+        const T* p10 = p00 + s0;
+        const T* p01 = p00 + s1;
+        const T* p11 = p10 + s1;
+        Real res = 0;
+        res += (w00 * g2) * Real(p00[0]);
+        res += (w10 * g2) * Real(p10[0]);
+        res += (w01 * g2) * Real(p01[0]);
+        res += (w11 * g2) * Real(p11[0]);
+        res += (w00 * f2) * Real(p00[1]);
+        res += (w10 * f2) * Real(p10[1]);
+        res += (w01 * f2) * Real(p01[1]);
+        res += (w11 * f2) * Real(p11[1]);
+        if constexpr (std::is_same_v<Real, float>) {
+            if (!std::isfinite(res)) [[unlikely]] {
+                auto get = [&](auto at) { return double(source[at]); };
+                res = Real(linear_value<3>(input, Point{double(q0), double(q1), double(q2)}, Border, fill, get));
+            }
+        }
+        dst_row[x] = static_cast<T>(res);
+    }
+}
+template<class Real, bool Border, class T> VCR_TARGET_CLONES inline void affine_2d_linear_interior_1c(
+    const T* __restrict source, T* __restrict dst_row, std::size_t in_b, std::size_t in_e,
+    std::size_t s0, Real b0, Real b1, Real m0, Real m1, Real o0, Real o1,
+    const Grid& input, double fill) {
+    for (std::size_t x = in_b; x < in_e; ++x) {
+        const Real rx = Real(x);
+        const Real q0 = (b0 + m0 * rx) + o0;
+        const Real q1 = (b1 + m1 * rx) + o1;
+        const Real fl0 = std::floor(q0), fl1 = std::floor(q1);
+        const Real f0 = q0 - fl0, f1 = q1 - fl1;
+        const Real g0 = Real(1) - f0, g1 = Real(1) - f1;
+        const T* p0 = source + std::size_t(fl0) * s0 + std::size_t(fl1);
+        const T* p1 = p0 + s0;
+        Real res = 0;
+        res += (g0 * g1) * Real(p0[0]);
+        res += (f0 * g1) * Real(p1[0]);
+        res += (g0 * f1) * Real(p0[1]);
+        res += (f0 * f1) * Real(p1[1]);
+        if constexpr (std::is_same_v<Real, float>) {
+            if (!std::isfinite(res)) [[unlikely]] {
+                auto get = [&](auto at) { return double(source[at]); };
+                res = Real(linear_value<2>(input, Point{double(q0), double(q1), 0.0}, Border, fill, get));
+            }
+        }
+        dst_row[x] = static_cast<T>(res);
+    }
+}
+template<std::size_t D, class Real, bool Border, bool Nearest, bool HasField, bool DisplacedId, class T>
+inline void resample_specialized(const T* __restrict source, T* __restrict destination,
+                                 const Grid& input, const Grid& output,
+                                 const Parameters& p, std::size_t channels,
+                                 double fill, Array& out) {
+    const std::size_t nz = D == 3 ? p.shape[0] : 1;
+    const std::size_t ny = p.shape[D - 2];
+    const std::size_t nx = p.shape[D - 1];
+    const std::size_t in_size = input.size;
+    const std::size_t out_size = output.size;
+
+    Real mat[D][D]{};
+    Real off[D]{};
+    std::int64_t in_n[D]{};
+    std::uint64_t u_lim[D]{};
+    Real in_max[D]{};
+    Real in_hi[D]{};
+    std::size_t in_s[D]{};
+    for (std::size_t a = 0; a < D; ++a) {
+        off[a] = Real(p.offset[a]);
+        in_n[a] = std::int64_t(input.shape[a]);
+        u_lim[a] = input.shape[a] > 1 ? std::uint64_t(input.shape[a] - 1) : 0;
+        in_max[a] = Real(input.shape[a] - 1);
+        in_hi[a] = Real(input.shape[a]);
+        in_s[a] = input.stride[a];
+        for (std::size_t b = 0; b < D; ++b) mat[a][b] = Real(p.matrix[a * D + b]);
+    }
+    const float* __restrict field = HasField ? p.field.data() : nullptr;
+    const int nmode = p.nearest_mode;
+    const bool finite_src = !Nearest ? all_finite(source, channels * in_size) : true;
+    bool safe_coords = affine_coords_finite<Real>(p, D);
+    if constexpr (HasField) {
+        if (safe_coords) {
+            safe_coords = all_finite(field, p.field.size()) &&
+                          !magnitude_exceeds(field, p.field.size(), double(std::numeric_limits<Real>::max()) / 16.0);
+        }
+    }
+    const Real rfill = Real(fill);
+    bool fill_ready = false;
+    T fill_val{};
+    auto get_fill = [&]() -> T {
+        if constexpr (std::is_floating_point_v<T>) {
+            return static_cast<T>(Nearest ? fill : double(rfill));
+        } else {
+            if (!fill_ready) {
+                fill_val = Array::checked_cast<T>(Nearest ? fill : double(rfill));
+                fill_ready = true;
+            }
+            return fill_val;
+        }
+    };
+
+    const std::size_t s0 = in_s[0];
+    const std::size_t s1 = D == 3 ? in_s[1] : 1;
+
+    for (std::size_t z = 0; z < nz; ++z) {
+        const Real rz = Real(z);
+        for (std::size_t y = 0; y < ny; ++y) {
+            const Real ry = Real(y);
+            Real base_q[D]{};
+            if constexpr (!DisplacedId) {
+                for (std::size_t a = 0; a < D; ++a) {
+                    if constexpr (D == 3) base_q[a] = (Real(0) + mat[a][0] * rz) + mat[a][1] * ry;
+                    else base_q[a] = Real(0) + mat[a][0] * ry;
+                }
+            }
+            const std::size_t row_i = (z * ny + y) * nx;
+
+            // Pure affine row-level OOB skip and strictly-interior interval [in_b, in_e).
+            std::size_t in_b = 0, in_e = 0;
+            if constexpr (!HasField && !DisplacedId) {
+                if (safe_coords) {
+                    if constexpr (!Border) {
+                        bool all_oob = false;
+                        for (std::size_t a = 0; a < D; ++a) {
+                            const Real q_start = (base_q[a] + mat[a][D - 1] * Real(0)) + off[a];
+                            const Real q_end = (base_q[a] + mat[a][D - 1] * Real(nx - 1)) + off[a];
+                            if ((q_start < Real(-1) && q_end < Real(-1)) || (q_start > in_hi[a] && q_end > in_hi[a])) {
+                                all_oob = true; break;
+                            }
+                        }
+                        if (all_oob) {
+                            const T fv = get_fill();
+                            for (std::size_t c = 0; c < channels; ++c)
+                                std::fill_n(destination + c * out_size + row_i, nx, fv);
+                            continue;
+                        }
+                    }
+                    double lo_x = 0.0, hi_x = double(nx) - 1.0;
+                    const double eps = 1e-4;
+                    bool ok = true;
+                    for (std::size_t a = 0; a < D; ++a) {
+                        const double b0 = double(base_q[a]) + double(off[a]);
+                        const double dm = double(mat[a][D - 1]);
+                        const double amin = eps;
+                        const double amax = double(in_n[a] - 1) - (Nearest ? 0.5 + eps : eps);
+                        if (amin > amax) { ok = false; break; }
+                        if (std::abs(dm) < 1e-12) {
+                            if (b0 < amin || b0 > amax) { ok = false; break; }
+                        } else if (dm > 0) {
+                            lo_x = std::max(lo_x, (amin - b0) / dm);
+                            hi_x = std::min(hi_x, (amax - b0) / dm);
+                        } else {
+                            lo_x = std::max(lo_x, (amax - b0) / dm);
+                            hi_x = std::min(hi_x, (amin - b0) / dm);
+                        }
+                    }
+                    if (ok && lo_x <= hi_x) {
+                        in_b = std::size_t(std::ceil(std::max(0.0, lo_x)));
+                        in_e = std::min(nx, std::size_t(std::floor(std::min(double(nx - 1), hi_x))) + 1);
+                        auto check_pt = [&](std::size_t xx) {
+                            for (std::size_t a = 0; a < D; ++a) {
+                                const Real qa = (base_q[a] + mat[a][D - 1] * Real(xx)) + off[a];
+                                if (qa < Real(0) || qa >= in_max[a]) return false;
+                            }
+                            return true;
+                        };
+                        while (in_b < in_e && !check_pt(in_b)) ++in_b;
+                        while (in_e > in_b && !check_pt(in_e - 1)) --in_e;
+                    }
+                }
+            }
+
+            auto eval_general = [&](std::size_t x) {
+                const std::size_t i = row_i + x;
+                std::array<Real, 3> q{};
+                if constexpr (DisplacedId) {
+                    if constexpr (D == 3) { q[0] = rz + off[0]; q[1] = ry + off[1]; q[2] = Real(x) + off[2]; }
+                    else { q[0] = ry + off[0]; q[1] = Real(x) + off[1]; }
+                } else {
+                    const Real rx = Real(x);
+                    for (std::size_t a = 0; a < D; ++a) q[a] = (base_q[a] + mat[a][D - 1] * rx) + off[a];
+                }
+                if constexpr (HasField) {
+                    const float* fp = field + i * D;
+                    for (std::size_t a = 0; a < D; ++a) q[a] += fp[a];
+                }
+                if constexpr (Nearest) {
+                    bool valid = true;
+                    std::size_t at = 0;
+                    for (std::size_t a = 0; a < D; ++a) {
+                        Real qa = q[a];
+                        if (!safe_coords) [[unlikely]] require(std::isfinite(qa), "nonfinite sampling coordinate");
+                        if constexpr (Border) qa = qa < Real(0) ? Real(0) : (qa > in_max[a] ? in_max[a] : qa);
+                        if (qa < Real(-1) || qa > in_hi[a]) { valid = false; continue; }
+                        const Real fl = std::floor(qa);
+                        const auto lo = std::int64_t(fl);
+                        const auto idx = nmode == 2 ? lo : lo + std::int64_t(vcr::nearest_rounds_up(qa - fl));
+                        if (idx < 0 || idx >= in_n[a]) valid = false;
+                        else at += std::size_t(idx) * in_s[a];
+                    }
+                    if (valid) {
+                        for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + i] = source[c * in_size + at];
+                    } else {
+                        const T fv = get_fill();
+                        for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + i] = fv;
+                    }
+                } else {
+                    std::int64_t lo[D]; Real frac[D];
+                    bool oob = false, interior = true;
+                    std::size_t base = 0;
+                    for (std::size_t a = 0; a < D; ++a) {
+                        Real qa = q[a];
+                        if (!safe_coords) [[unlikely]] require(std::isfinite(qa), "nonfinite sampling coordinate");
+                        if constexpr (Border) qa = qa < Real(0) ? Real(0) : (qa > in_max[a] ? in_max[a] : qa);
+                        if (qa < Real(-1) || qa > in_hi[a]) { oob = true; break; }
+                        const Real fl = std::floor(qa);
+                        lo[a] = std::int64_t(fl); frac[a] = qa - fl;
+                        interior &= std::uint64_t(lo[a]) < u_lim[a];
+                        if (lo[a] >= 0) base += std::size_t(lo[a]) * in_s[a];
+                    }
+                    if (oob) {
+                        const T fv = get_fill();
+                        for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + i] = fv;
+                        return;
+                    }
+                    if (interior && finite_src) [[likely]] {
+                        if constexpr (D == 3) {
+                            const Real f0 = frac[0], g0 = Real(1) - f0;
+                            const Real f1 = frac[1], g1 = Real(1) - f1;
+                            const Real f2 = frac[2], g2 = Real(1) - f2;
+                            const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                            const Real w000 = w00 * g2, w100 = w10 * g2, w010 = w01 * g2, w110 = w11 * g2;
+                            const Real w001 = w00 * f2, w101 = w10 * f2, w011 = w01 * f2, w111 = w11 * f2;
+                            for (std::size_t c = 0; c < channels; ++c) {
+                                const T* p00 = source + c * in_size + base;
+                                const T* p10 = p00 + s0;
+                                const T* p01 = p00 + s1;
+                                const T* p11 = p10 + s1;
+                                Real res = 0;
+                                res += w000 * Real(p00[0]); res += w100 * Real(p10[0]);
+                                res += w010 * Real(p01[0]); res += w110 * Real(p11[0]);
+                                res += w001 * Real(p00[1]); res += w101 * Real(p10[1]);
+                                res += w011 * Real(p01[1]); res += w111 * Real(p11[1]);
+                                if constexpr (std::is_same_v<Real, float>) {
+                                    if (!std::isfinite(res)) [[unlikely]] {
+                                        auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                        res = Real(linear_value<3>(input, Point{double(q[0]), double(q[1]), double(q[2])}, Border, fill, get));
+                                    }
+                                }
+                                if constexpr (std::is_floating_point_v<T>) destination[c * out_size + i] = static_cast<T>(res);
+                                else out.set(c * out_size + i, res);
+                            }
+                        } else {
+                            const Real f0 = frac[0], g0 = Real(1) - f0, f1 = frac[1], g1 = Real(1) - f1;
+                            const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                            for (std::size_t c = 0; c < channels; ++c) {
+                                const T* p0 = source + c * in_size + base; const T* p1 = p0 + s0;
+                                Real res = 0;
+                                res += w00 * Real(p0[0]); res += w10 * Real(p1[0]);
+                                res += w01 * Real(p0[1]); res += w11 * Real(p1[1]);
+                                if constexpr (std::is_same_v<Real, float>) {
+                                    if (!std::isfinite(res)) [[unlikely]] {
+                                        auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                        res = Real(linear_value<2>(input, Point{double(q[0]), double(q[1]), 0.0}, Border, fill, get));
+                                    }
+                                }
+                                if constexpr (std::is_floating_point_v<T>) destination[c * out_size + i] = static_cast<T>(res);
+                                else out.set(c * out_size + i, res);
+                            }
+                        }
+                    } else {
+                        for (std::size_t c = 0; c < channels; ++c) {
+                            auto get = [&](auto at) { return Real(source[c * in_size + at]); };
+                            Real res = linear_value<D>(input, q, Border, fill, get);
+                            if constexpr (std::is_floating_point_v<T>) destination[c * out_size + i] = static_cast<T>(res);
+                            else out.set(c * out_size + i, res);
+                        }
+                    }
+                }
+            };
+
+            if constexpr (!HasField && !DisplacedId) {
+                if (in_e > in_b && (Nearest || (finite_src && std::is_floating_point_v<T>))) {
+                    for (std::size_t x = 0; x < in_b; ++x) eval_general(x);
+                    if (channels == 1) {
+                        if constexpr (Nearest) {
+                            if constexpr (D == 3)
+                                affine_3d_nearest_interior_1c(source, destination + row_i, in_b, in_e, s0, s1,
+                                                              base_q[0], base_q[1], base_q[2],
+                                                              mat[0][2], mat[1][2], mat[2][2],
+                                                              off[0], off[1], off[2], nmode);
+                            else
+                                affine_2d_nearest_interior_1c(source, destination + row_i, in_b, in_e, s0,
+                                                              base_q[0], base_q[1], mat[0][1], mat[1][1],
+                                                              off[0], off[1], nmode);
+                        } else {
+                            if constexpr (D == 3)
+                                affine_3d_linear_interior_1c<Real, Border>(source, destination + row_i, in_b, in_e, s0, s1,
+                                                                           base_q[0], base_q[1], base_q[2],
+                                                                           mat[0][2], mat[1][2], mat[2][2],
+                                                                           off[0], off[1], off[2], input, fill);
+                            else
+                                affine_2d_linear_interior_1c<Real, Border>(source, destination + row_i, in_b, in_e, s0,
+                                                                           base_q[0], base_q[1], mat[0][1], mat[1][1],
+                                                                           off[0], off[1], input, fill);
+                        }
+                    } else if constexpr (Nearest) {
+                        // Compute source address once per voxel and gather all channels.
+                        for (std::size_t x = in_b; x < in_e; ++x) {
+                            const Real rx = Real(x);
+                            std::size_t at = 0;
+                            if constexpr (D == 3) {
+                                const Real q0 = (base_q[0] + mat[0][2] * rx) + off[0];
+                                const Real q1 = (base_q[1] + mat[1][2] * rx) + off[1];
+                                const Real q2 = (base_q[2] + mat[2][2] * rx) + off[2];
+                                const Real fl0 = std::floor(q0), fl1 = std::floor(q1), fl2 = std::floor(q2);
+                                const std::size_t i0 = std::size_t(fl0) + (nmode == 2 ? 0 : std::size_t(vcr::nearest_rounds_up(q0 - fl0)));
+                                const std::size_t i1 = std::size_t(fl1) + (nmode == 2 ? 0 : std::size_t(vcr::nearest_rounds_up(q1 - fl1)));
+                                const std::size_t i2 = std::size_t(fl2) + (nmode == 2 ? 0 : std::size_t(vcr::nearest_rounds_up(q2 - fl2)));
+                                at = i0 * s0 + i1 * s1 + i2;
+                            } else {
+                                const Real q0 = (base_q[0] + mat[0][1] * rx) + off[0];
+                                const Real q1 = (base_q[1] + mat[1][1] * rx) + off[1];
+                                const Real fl0 = std::floor(q0), fl1 = std::floor(q1);
+                                const std::size_t i0 = std::size_t(fl0) + (nmode == 2 ? 0 : std::size_t(vcr::nearest_rounds_up(q0 - fl0)));
+                                const std::size_t i1 = std::size_t(fl1) + (nmode == 2 ? 0 : std::size_t(vcr::nearest_rounds_up(q1 - fl1)));
+                                at = i0 * s0 + i1;
+                            }
+                            for (std::size_t c = 0; c < channels; ++c)
+                                destination[c * out_size + row_i + x] = source[c * in_size + at];
+                        }
+                    } else {
+                        // Compute trilinear/bilinear weights once per voxel across all channels.
+                        for (std::size_t x = in_b; x < in_e; ++x) {
+                            const Real rx = Real(x);
+                            if constexpr (D == 3) {
+                                const Real q0 = (base_q[0] + mat[0][2] * rx) + off[0];
+                                const Real q1 = (base_q[1] + mat[1][2] * rx) + off[1];
+                                const Real q2 = (base_q[2] + mat[2][2] * rx) + off[2];
+                                const Real fl0 = std::floor(q0), fl1 = std::floor(q1), fl2 = std::floor(q2);
+                                const Real f0 = q0 - fl0, f1 = q1 - fl1, f2 = q2 - fl2;
+                                const Real g0 = Real(1) - f0, g1 = Real(1) - f1, g2 = Real(1) - f2;
+                                const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                                const Real w000 = w00 * g2, w100 = w10 * g2, w010 = w01 * g2, w110 = w11 * g2;
+                                const Real w001 = w00 * f2, w101 = w10 * f2, w011 = w01 * f2, w111 = w11 * f2;
+                                const std::size_t base = std::size_t(fl0) * s0 + std::size_t(fl1) * s1 + std::size_t(fl2);
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    const T* p00 = source + c * in_size + base;
+                                    const T* p10 = p00 + s0; const T* p01 = p00 + s1; const T* p11 = p10 + s1;
+                                    Real res = 0;
+                                    res += w000 * Real(p00[0]); res += w100 * Real(p10[0]);
+                                    res += w010 * Real(p01[0]); res += w110 * Real(p11[0]);
+                                    res += w001 * Real(p00[1]); res += w101 * Real(p10[1]);
+                                    res += w011 * Real(p01[1]); res += w111 * Real(p11[1]);
+                                    if constexpr (std::is_same_v<Real, float>) {
+                                        if (!std::isfinite(res)) [[unlikely]] {
+                                            auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                            res = Real(linear_value<3>(input, Point{double(q0), double(q1), double(q2)}, Border, fill, get));
+                                        }
+                                    }
+                                    destination[c * out_size + row_i + x] = static_cast<T>(res);
+                                }
+                            } else {
+                                const Real q0 = (base_q[0] + mat[0][1] * rx) + off[0];
+                                const Real q1 = (base_q[1] + mat[1][1] * rx) + off[1];
+                                const Real fl0 = std::floor(q0), fl1 = std::floor(q1);
+                                const Real f0 = q0 - fl0, f1 = q1 - fl1;
+                                const Real g0 = Real(1) - f0, g1 = Real(1) - f1;
+                                const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                                const std::size_t base = std::size_t(fl0) * s0 + std::size_t(fl1);
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    const T* p0 = source + c * in_size + base; const T* p1 = p0 + s0;
+                                    Real res = 0;
+                                    res += w00 * Real(p0[0]); res += w10 * Real(p1[0]);
+                                    res += w01 * Real(p0[1]); res += w11 * Real(p1[1]);
+                                    if constexpr (std::is_same_v<Real, float>) {
+                                        if (!std::isfinite(res)) [[unlikely]] {
+                                            auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                            res = Real(linear_value<2>(input, Point{double(q0), double(q1), 0.0}, Border, fill, get));
+                                        }
+                                    }
+                                    destination[c * out_size + row_i + x] = static_cast<T>(res);
+                                }
+                            }
+                        }
+                    }
+                    for (std::size_t x = in_e; x < nx; ++x) eval_general(x);
+                    continue;
+                }
+            }
+            if constexpr (DisplacedId && HasField && D == 2) {
+                if (safe_coords && (Nearest || (finite_src && std::is_floating_point_v<T>))) {
+                    const Real yb = ry + off[0], o1 = off[1];
+                    const float* __restrict frow = field + row_i * 2;
+                    const std::uint64_t u0 = u_lim[0], u1 = u_lim[1];
+                    const std::uint64_t un0 = std::uint64_t(in_n[0]), un1 = std::uint64_t(in_n[1]);
+                    for (std::size_t x = 0; x < nx; ++x) {
+                        Real q0 = yb + frow[x * 2];
+                        Real q1 = (Real(x) + o1) + frow[x * 2 + 1];
+                        if constexpr (Border) {
+                            q0 = q0 < Real(0) ? Real(0) : (q0 > in_max[0] ? in_max[0] : q0);
+                            q1 = q1 < Real(0) ? Real(0) : (q1 > in_max[1] ? in_max[1] : q1);
+                        } else if (q0 < Real(-1) || q0 > in_hi[0] || q1 < Real(-1) || q1 > in_hi[1]) {
+                            const T fv = get_fill();
+                            for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = fv;
+                            continue;
+                        }
+                        const Real fl0 = std::floor(q0), fl1 = std::floor(q1);
+                        const std::int64_t l0 = std::int64_t(fl0), l1 = std::int64_t(fl1);
+                        if constexpr (Nearest) {
+                            const std::int64_t i0 = nmode == 2 ? l0 : l0 + std::int64_t(vcr::nearest_rounds_up(q0 - fl0));
+                            const std::int64_t i1 = nmode == 2 ? l1 : l1 + std::int64_t(vcr::nearest_rounds_up(q1 - fl1));
+                            if (std::uint64_t(i0) < un0 && std::uint64_t(i1) < un1) [[likely]] {
+                                const std::size_t at = std::size_t(i0) * s0 + std::size_t(i1);
+                                for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = source[c * in_size + at];
+                            } else {
+                                const T fv = get_fill();
+                                for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = fv;
+                            }
+                        } else {
+                            if (std::uint64_t(l0) < u0 && std::uint64_t(l1) < u1) [[likely]] {
+                                const Real f0 = q0 - fl0, f1 = q1 - fl1;
+                                const Real g0 = Real(1) - f0, g1 = Real(1) - f1;
+                                const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                                const std::size_t base = std::size_t(l0) * s0 + std::size_t(l1);
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    const T* p0 = source + c * in_size + base; const T* p1 = p0 + s0;
+                                    Real res = 0;
+                                    res += w00 * Real(p0[0]); res += w10 * Real(p1[0]);
+                                    res += w01 * Real(p0[1]); res += w11 * Real(p1[1]);
+                                    if constexpr (std::is_same_v<Real, float>) {
+                                        if (!std::isfinite(res)) [[unlikely]] {
+                                            auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                            res = Real(linear_value<2>(input, Point{double(q0), double(q1), 0.0}, Border, fill, get));
+                                        }
+                                    }
+                                    destination[c * out_size + row_i + x] = static_cast<T>(res);
+                                }
+                            } else {
+                                const std::array<Real, 3> q{q0, q1, Real(0)};
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    auto get = [&](auto at) { return Real(source[c * in_size + at]); };
+                                    destination[c * out_size + row_i + x] = static_cast<T>(linear_value<2>(input, q, Border, fill, get));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if constexpr (DisplacedId && HasField && D == 3) {
+                if (safe_coords && (Nearest || (finite_src && std::is_floating_point_v<T>))) {
+                    const Real zb = rz + off[0], yb = ry + off[1], o2 = off[2];
+                    const float* __restrict frow = field + row_i * 3;
+                    const std::uint64_t u0 = u_lim[0], u1 = u_lim[1], u2 = u_lim[2];
+                    const std::uint64_t un0 = std::uint64_t(in_n[0]), un1 = std::uint64_t(in_n[1]), un2 = std::uint64_t(in_n[2]);
+                    for (std::size_t x = 0; x < nx; ++x) {
+                        Real q0 = zb + frow[x * 3];
+                        Real q1 = yb + frow[x * 3 + 1];
+                        Real q2 = (Real(x) + o2) + frow[x * 3 + 2];
+                        if constexpr (Border) {
+                            q0 = q0 < Real(0) ? Real(0) : (q0 > in_max[0] ? in_max[0] : q0);
+                            q1 = q1 < Real(0) ? Real(0) : (q1 > in_max[1] ? in_max[1] : q1);
+                            q2 = q2 < Real(0) ? Real(0) : (q2 > in_max[2] ? in_max[2] : q2);
+                        } else if (q0 < Real(-1) || q0 > in_hi[0] || q1 < Real(-1) || q1 > in_hi[1] || q2 < Real(-1) || q2 > in_hi[2]) {
+                            const T fv = get_fill();
+                            for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = fv;
+                            continue;
+                        }
+                        const Real fl0 = std::floor(q0), fl1 = std::floor(q1), fl2 = std::floor(q2);
+                        const std::int64_t l0 = std::int64_t(fl0), l1 = std::int64_t(fl1), l2 = std::int64_t(fl2);
+                        if constexpr (Nearest) {
+                            const std::int64_t i0 = nmode == 2 ? l0 : l0 + std::int64_t(vcr::nearest_rounds_up(q0 - fl0));
+                            const std::int64_t i1 = nmode == 2 ? l1 : l1 + std::int64_t(vcr::nearest_rounds_up(q1 - fl1));
+                            const std::int64_t i2 = nmode == 2 ? l2 : l2 + std::int64_t(vcr::nearest_rounds_up(q2 - fl2));
+                            if (std::uint64_t(i0) < un0 && std::uint64_t(i1) < un1 && std::uint64_t(i2) < un2) [[likely]] {
+                                const std::size_t at = std::size_t(i0) * s0 + std::size_t(i1) * s1 + std::size_t(i2);
+                                for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = source[c * in_size + at];
+                            } else {
+                                const T fv = get_fill();
+                                for (std::size_t c = 0; c < channels; ++c) destination[c * out_size + row_i + x] = fv;
+                            }
+                        } else {
+                            if (std::uint64_t(l0) < u0 && std::uint64_t(l1) < u1 && std::uint64_t(l2) < u2) [[likely]] {
+                                const Real f0 = q0 - fl0, f1 = q1 - fl1, f2 = q2 - fl2;
+                                const Real g0 = Real(1) - f0, g1 = Real(1) - f1, g2 = Real(1) - f2;
+                                const Real w00 = g0 * g1, w10 = f0 * g1, w01 = g0 * f1, w11 = f0 * f1;
+                                const Real w000 = w00 * g2, w100 = w10 * g2, w010 = w01 * g2, w110 = w11 * g2;
+                                const Real w001 = w00 * f2, w101 = w10 * f2, w011 = w01 * f2, w111 = w11 * f2;
+                                const std::size_t base = std::size_t(l0) * s0 + std::size_t(l1) * s1 + std::size_t(l2);
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    const T* p00 = source + c * in_size + base;
+                                    const T* p10 = p00 + s0;
+                                    const T* p01 = p00 + s1;
+                                    const T* p11 = p10 + s1;
+                                    Real res = 0;
+                                    res += w000 * Real(p00[0]); res += w100 * Real(p10[0]);
+                                    res += w010 * Real(p01[0]); res += w110 * Real(p11[0]);
+                                    res += w001 * Real(p00[1]); res += w101 * Real(p10[1]);
+                                    res += w011 * Real(p01[1]); res += w111 * Real(p11[1]);
+                                    if constexpr (std::is_same_v<Real, float>) {
+                                        if (!std::isfinite(res)) [[unlikely]] {
+                                            auto get = [&](auto at) { return double(source[c * in_size + at]); };
+                                            res = Real(linear_value<3>(input, Point{double(q0), double(q1), double(q2)}, Border, fill, get));
+                                        }
+                                    }
+                                    destination[c * out_size + row_i + x] = static_cast<T>(res);
+                                }
+                            } else {
+                                const std::array<Real, 3> q{q0, q1, q2};
+                                for (std::size_t c = 0; c < channels; ++c) {
+                                    auto get = [&](auto at) { return Real(source[c * in_size + at]); };
+                                    destination[c * out_size + row_i + x] = static_cast<T>(linear_value<3>(input, q, Border, fill, get));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (std::size_t x = 0; x < nx; ++x) eval_general(x);
+        }
+    }
+}
+} // namespace spatial_detail
 template<std::size_t D, class Real> Array resample_impl(const Array& src, const Parameters& p, bool nearest, double fill, bool validity = false, std::size_t field_axis = D) {
     Grid input(src.spatial()), output(p.shape); constexpr auto d = D;
     Shape shape{src.shape[0]}; shape.insert(shape.end(), p.shape.begin(), p.shape.end()); auto out = Array::uninitialized(shape, src.kind, src.bytes);
@@ -247,47 +865,71 @@ template<std::size_t D, class Real> Array resample_impl(const Array& src, const 
         resample_axis_displacement<Real>(src, out, p, field_axis, nearest, fill);
         return out;
     }
+    const bool has_field = !p.field.empty();
+    const bool displaced_identity = has_field && p.matrix == identity(d);
+    if (!validity) {
+        src.typed([&](const auto* source) {
+            using T = std::remove_cv_t<std::remove_pointer_t<decltype(source)>>;
+            auto* destination = static_cast<T*>(out.data());
+            auto dispatch = [&]<bool B, bool N, bool F, bool DI>() {
+                spatial_detail::resample_specialized<D, Real, B, N, F, DI>(
+                    source, destination, input, output, p, src.shape[0], fill, out);
+            };
+            if (p.border) {
+                if (nearest) {
+                    if (displaced_identity) dispatch.template operator()<true, true, true, true>();
+                    else if (has_field) dispatch.template operator()<true, true, true, false>();
+                    else dispatch.template operator()<true, true, false, false>();
+                } else {
+                    if (displaced_identity) dispatch.template operator()<true, false, true, true>();
+                    else if (has_field) dispatch.template operator()<true, false, true, false>();
+                    else dispatch.template operator()<true, false, false, false>();
+                }
+            } else {
+                if (nearest) {
+                    if (displaced_identity) dispatch.template operator()<false, true, true, true>();
+                    else if (has_field) dispatch.template operator()<false, true, true, false>();
+                    else dispatch.template operator()<false, true, false, false>();
+                } else {
+                    if (displaced_identity) dispatch.template operator()<false, false, true, true>();
+                    else if (has_field) dispatch.template operator()<false, false, true, false>();
+                    else dispatch.template operator()<false, false, false, false>();
+                }
+            }
+        });
+        return out;
+    }
     src.typed([&](const auto* source) {
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(source)>>;
         auto* destination = static_cast<T*>(out.data());
         const auto nz = d == 3 ? p.shape[0] : 1, ny = p.shape[d - 2], nx = p.shape.back();
-        const bool displaced_identity=!p.field.empty() && p.matrix==identity(d);
-        for (std::size_t z = 0; z < nz; ++z) for (std::size_t y = 0; y < ny; ++y)
-            for (std::size_t x = 0; x < nx; ++x) {
-            const auto i = (z * ny + y) * nx + x;
-            std::array<Real,3> pos{};
-            if constexpr (d == 3) pos[0] = Real(z);
-            pos[d - 2] = Real(y); pos[d - 1] = Real(x);
-            auto q = pos;
+        Real mat[D][D]{}, off[D]{};
+        for (std::size_t a = 0; a < d; ++a) {
+            off[a] = Real(p.offset[a]);
+            for (std::size_t b = 0; b < d; ++b) mat[a][b] = Real(p.matrix[a * d + b]);
+        }
+        for (std::size_t z = 0; z < nz; ++z) for (std::size_t y = 0; y < ny; ++y) {
+            Real base_q[D]{};
             if (!displaced_identity) {
-                q = {};
-                for (std::size_t a=0;a<d;++a) for(std::size_t b=0;b<d;++b) q[a] += Real(p.matrix[a*d+b])*pos[b];
-            }
-            for (std::size_t a = 0; a < d; ++a) {
-                q[a] += Real(p.offset[a]);
-                // The displacement is already sampled on this output grid.
-                if (!p.field.empty()) q[a] += p.field[i * d + a];
-            }
-            if (nearest) {
-                bool valid = true; std::size_t at = 0;
                 for (std::size_t a = 0; a < d; ++a) {
-                    require(std::isfinite(q[a]), "nonfinite sampling coordinate");
-                    if (p.border) q[a] = std::clamp(q[a], Real(0), Real(input.shape[a] - 1));
-                    if (q[a] < -1 || q[a] > Real(input.shape[a])) { valid = false; continue; }
-                    auto x = nearest_index(q[a], p.nearest_mode);
-                    if (x < 0 || x >= std::int64_t(input.shape[a])) valid = false; else at += std::size_t(x) * input.stride[a];
+                    if constexpr (d == 3) base_q[a] = (Real(0) + mat[a][0] * Real(z)) + mat[a][1] * Real(y);
+                    else base_q[a] = Real(0) + mat[a][0] * Real(y);
                 }
-                for (std::size_t c = 0; c < src.shape[0]; ++c) {
-                    if (valid) destination[c * output.size + i] = source[c * input.size + at];
-                    else out.set(c * output.size + i, fill);
+            }
+            for (std::size_t x = 0; x < nx; ++x) {
+                const auto i = (z * ny + y) * nx + x;
+                std::array<Real, 3> q{};
+                if (displaced_identity) {
+                    if constexpr (d == 3) { q[0] = Real(z) + off[0]; q[1] = Real(y) + off[1]; q[2] = Real(x) + off[2]; }
+                    else { q[0] = Real(y) + off[0]; q[1] = Real(x) + off[1]; }
+                } else {
+                    const Real rx = Real(x);
+                    for (std::size_t a = 0; a < d; ++a) q[a] = (base_q[a] + mat[a][d - 1] * rx) + off[a];
                 }
-            } else {
+                if (has_field) for (std::size_t a = 0; a < d; ++a) q[a] += p.field[i * d + a];
                 for (std::size_t c = 0; c < src.shape[0]; ++c) {
                     auto get = [&](auto at) { return Real(source[c * input.size + at]); };
-                    // Check support directly: a rounded sum of all-one samples
-                    // can be below 1 even though every contributor is valid.
-                    Real value = validity ? linear_value<D, true>(input,q,false,fill,get)
-                                            : linear_value<D>(input,q,p.border,fill,get);
+                    Real value = linear_value<D, true>(input, q, false, fill, get);
                     if constexpr (std::is_floating_point_v<T>) destination[c * output.size + i] = static_cast<T>(value);
                     else out.set(c * output.size + i, value);
                 }
