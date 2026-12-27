@@ -12,10 +12,41 @@ template<class T> VCR_HD inline volume_detail::ComplexT<T> adapt_amplitude(volum
     auto unit=amplitude?input.scale(T(1)/amplitude):ComplexT<T>{1,0};return unit.scale((T(1)-blend)*amplitude+blend*target);
 }
 template<class T> inline void channel_apply(const FDA& t,std::vector<T>& v,const Grid& grid,const ChannelPlan& p){
-    using namespace volume_detail;if(p.values[0]==0)return;with_grid(grid.shape,[&](const auto& g){auto ref=reference_channel<T>(t.reference,p.channel);std::vector<ComplexT<T>> source(g.size),reference(g.size);
-    for(std::size_t i=0;i<g.size;++i){source[i].re=v[i];reference[i].re=ref[i];}fft_volume(source,g,false);fft_volume(reference,g,false);
-    for(std::size_t i=0;i<g.size;++i)if(low_frequency(g,i,p.values[1]))source[i]=adapt_amplitude(source[i],reference[i],T(p.values[0]));
-    fft_volume(source,g,true);for(std::size_t i=0;i<g.size;++i)v[i]=source[i].re;
+    using namespace volume_detail;if(p.values[0]==0)return;
+    with_grid(grid.shape,[&](const auto& g){
+        auto ref=reference_channel<T>(t.reference,p.channel);
+        constexpr int D = int(sizeof(g.n) / sizeof(g.n[0]));
+        if constexpr (D == 2 || D == 3) {
+            const T blend = T(p.values[0]);
+            const double fraction = p.values[1];
+            const std::size_t nx = g.n[D - 1], ny = g.n[D - 2];
+            fft_cpu_detail::StockhamPlan<T> px(nx, false), py(ny, false), ipx(nx, true), ipy(ny, true);
+            std::unique_ptr<fft_cpu_detail::StockhamPlan<T>> pz, ipz;
+            std::vector<std::size_t> ky = fft_cpu_detail::kept_freq_indices(ny, fraction), kz;
+            if constexpr (D == 3) {
+                pz = std::make_unique<fft_cpu_detail::StockhamPlan<T>>(g.n[0], false);
+                ipz = std::make_unique<fft_cpu_detail::StockhamPlan<T>>(g.n[0], true);
+                kz = fft_cpu_detail::kept_freq_indices(g.n[0], fraction);
+            }
+            auto src_box = fft_cpu_detail::rfft_low_box<T, D>(v.data(), g, fraction, px, py, pz.get(), ky, kz);
+            auto ref_box = fft_cpu_detail::rfft_low_box<T, D>(ref.data(), g, fraction, px, py, pz.get(), ky, kz);
+            if (fraction >= 1.0) {
+                for (std::size_t i = 0; i < src_box.size(); ++i)
+                    src_box[i] = adapt_amplitude(src_box[i], ref_box[i], blend);
+                fft_cpu_detail::irfft_low_box<T, D, false>(src_box, v.data(), g, fraction, ipx, ipy, ipz.get(), ky, kz);
+            } else {
+                for (std::size_t i = 0; i < src_box.size(); ++i) {
+                    const auto adapted = adapt_amplitude(src_box[i], ref_box[i], blend);
+                    src_box[i] = {adapted.re - src_box[i].re, adapted.im - src_box[i].im};
+                }
+                fft_cpu_detail::irfft_low_box<T, D, true>(src_box, v.data(), g, fraction, ipx, ipy, ipz.get(), ky, kz);
+            }
+        } else {
+            std::vector<ComplexT<T>> source(g.size),reference(g.size);
+            for(std::size_t i=0;i<g.size;++i){source[i].re=v[i];reference[i].re=ref[i];}fft_volume(source,g,false);fft_volume(reference,g,false);
+            for(std::size_t i=0;i<g.size;++i)if(low_frequency(g,i,p.values[1]))source[i]=adapt_amplitude(source[i],reference[i],T(p.values[0]));
+            fft_volume(source,g,true);for(std::size_t i=0;i<g.size;++i)v[i]=source[i].re;
+        }
     });
 }
 inline Parameters sample(const FDA& t,const Sample& s,Random& r) {
