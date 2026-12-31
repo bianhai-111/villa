@@ -2092,7 +2092,7 @@ def prepare_main_phase_tracks(
 
     def finish_prepared(
             flat_zyx_np, lengths_new, surviving_indices,
-            crossing_csr_override=None):
+            crossing_csr_override=None, arclengths_override=None):
         offsets_new = np.empty(len(lengths_new) + 1, dtype=np.int64)
         offsets_new[0] = 0
         np.cumsum(lengths_new, out=offsets_new[1:])
@@ -2106,7 +2106,9 @@ def prepare_main_phase_tracks(
             'device': torch.device(device),
             'staging': None,
             'resampled_cache': {},
-            'arclengths_cpu': arclengths[surviving_indices],
+            'arclengths_cpu': (
+                arclengths_override if arclengths_override is not None
+                else arclengths[surviving_indices]),
             'length_bin_weights': None,
             'active_max_crossings': 0,
             'crossing_precompute_max': (
@@ -2237,48 +2239,92 @@ def prepare_main_phase_tracks(
     keep_np = _track_points_far_from_anchors_mask(
         flat_zyx_np, anchor_tree, exclusion_radius, progress=progress)
     num_tracks_orig = len(working_tracks)
-    # Points are already grouped by track.  Segment reduction replaces the old
-    # int64 track-id-per-point array (7.3 GiB for the 2um store).
-    new_lengths = np.add.reduceat(
-        keep_np, input_offsets[:-1], dtype=np.int64)
-    surviving = np.where(new_lengths >= 2)[0]
-    print(f'kept {len(surviving)} / {len(working_tracks)} tracks')
-    if len(surviving) == 0:
+    n_points = len(flat_zyx_np)
+    if n_points == 0 or not np.any(keep_np):
+        print(f'kept 0 / {num_tracks_orig} tracks')
         return None
-    # Drop the residual 0/1-point tracks without constructing IDs or sorting:
-    # stable boolean compaction preserves both track and local-point order.
-    surviving_points = np.repeat(
-        new_lengths >= 2, np.diff(input_offsets))
-    keep_np &= surviving_points
-    del surviving_points
-    lengths_new = new_lengths[surviving].astype(np.int64)
-    compact_zyx_np = flat_zyx_np[keep_np]
+    # Split each track at excluded points into contiguous kept runs (length >= 2)
+    # rather than stitching disconnected prefixes/suffixes across excluded gaps.
+    orig_lengths = np.diff(input_offsets)
+    is_track_start = np.zeros(n_points, dtype=bool)
+    is_track_start[input_offsets[:-1][orig_lengths > 0]] = True
+
+    prev_kept = np.empty(n_points, dtype=bool)
+    prev_kept[0] = False
+    prev_kept[1:] = keep_np[:-1]
+    run_start_mask = keep_np & (~prev_kept | is_track_start)
+
+    next_kept = np.empty(n_points, dtype=bool)
+    next_kept[:-1] = keep_np[1:]
+    next_kept[-1] = False
+    next_is_start = np.empty(n_points, dtype=bool)
+    next_is_start[:-1] = is_track_start[1:]
+    next_is_start[-1] = True
+    run_end_mask = keep_np & (~next_kept | next_is_start)
+
+    run_starts = np.flatnonzero(run_start_mask)
+    run_ends = np.flatnonzero(run_end_mask) + 1
+    run_lengths = run_ends - run_starts
+    valid_runs = run_lengths >= 2
+    if not np.any(valid_runs):
+        print(f'kept 0 / {num_tracks_orig} tracks')
+        return None
+
+    valid_starts = run_starts[valid_runs]
+    lengths_new = run_lengths[valid_runs].astype(np.int64)
+    surviving = (
+        np.searchsorted(input_offsets, valid_starts, side='right') - 1
+    ).astype(np.int64)
+    print(f'kept {len(surviving)} / {num_tracks_orig} tracks')
+
+    run_id_per_point = np.cumsum(run_start_mask, dtype=np.int32) - np.int32(1)
+    valid_run_to_out = np.full(len(run_starts), -1, dtype=np.int32)
+    valid_run_to_out[valid_runs] = np.arange(len(lengths_new), dtype=np.int32)
+    old_point_to_output_row = np.where(
+        keep_np,
+        valid_run_to_out[np.maximum(run_id_per_point, 0)],
+        np.int32(-1),
+    )
+    keep_final = old_point_to_output_row >= 0
+    compact_zyx_np = flat_zyx_np[keep_final]
+    output_offsets = np.empty(len(lengths_new) + 1, dtype=np.int64)
+    output_offsets[0] = 0
+    np.cumsum(lengths_new, out=output_offsets[1:])
+
+    seg_steps = np.linalg.norm(
+        np.diff(compact_zyx_np.astype(np.float64), axis=0), axis=1)
+    if len(lengths_new) > 1:
+        seg_steps[output_offsets[1:-1] - 1] = 0.0
+    cum_arc = np.empty(len(compact_zyx_np), dtype=np.float64)
+    cum_arc[0] = 0.0
+    np.cumsum(seg_steps, out=cum_arc[1:])
+    arclengths_new = cum_arc[output_offsets[1:] - 1] - cum_arc[output_offsets[:-1]]
+
     crossing_csr_override = None
     if track_graph is not None:
-        if int(keep_np.sum()) >= np.iinfo(np.int32).max:
+        if int(keep_final.sum()) >= np.iinfo(np.int32).max:
             raise ValueError(
                 'point-clipped track output exceeds the int32 crossing limit')
         old_point_to_new = np.cumsum(
-            keep_np, dtype=np.int32) - np.int32(1)
-        old_point_to_new[~keep_np] = -1
-        output_offsets = np.empty(len(lengths_new) + 1, dtype=np.int64)
-        output_offsets[0] = 0
-        np.cumsum(lengths_new, out=output_offsets[1:])
+            keep_final, dtype=np.int32) - np.int32(1)
+        old_point_to_new[~keep_final] = -1
         crossing_csr_override = track_graph.clipped_csr(
             working_source_ids, input_offsets, surviving,
-            old_point_to_new, output_offsets)
+            old_point_to_new, output_offsets,
+            old_point_to_output_row=old_point_to_output_row)
         del old_point_to_new
         print(
             f'track crossings: remapped TrackGraph after point exclusion '
             f'({len(crossing_csr_override["partners"])} directed crossings)')
-    del keep_np, flat_zyx_np
+    del keep_np, keep_final, old_point_to_output_row, flat_zyx_np
     print(
         f'track radius loss: {len(surviving)}/{num_tracks_orig} tracks survive exclusion '
         f'(radius {exclusion_radius:.1f}); {int(lengths_new.sum())} points retained'
     )
     return finish_prepared(
         compact_zyx_np, lengths_new, surviving,
-        crossing_csr_override=crossing_csr_override)
+        crossing_csr_override=crossing_csr_override,
+        arclengths_override=arclengths_new)
 
 
 def _attach_device_resident_points(bundle, device):

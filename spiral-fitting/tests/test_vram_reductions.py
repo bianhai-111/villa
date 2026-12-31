@@ -1109,5 +1109,74 @@ class CheckpointLoadingTests(unittest.TestCase):
             self.assertEqual(loaded['cfg']['value'], 3)
 
 
+class TrackExclusionSplittingTests(unittest.TestCase):
+    def test_interior_exclusion_splits_tracks_without_gap_bridging_and_recomputes_arclengths(self):
+        from tracks import _build_resampled_track_bundle
+
+        # Track 0 runs x=0..40 (step 2); anchor at (10,10,20) with radius 7 carves x in [14..26],
+        # leaving prefix x=0..12 (7 pts, len=12) and suffix x=28..40 (7 pts, len=12).
+        track0 = np.stack([
+            np.full(21, 10.0),
+            np.full(21, 10.0),
+            np.arange(0, 42, 2, dtype=np.float32),
+        ], axis=1).astype(np.float32)
+        # Track 1 has two isolated singletons (x=12 and x=28) separated by excluded points:
+        # must be dropped completely rather than glued into a fake 2-point bridge.
+        track1 = np.array([
+            [10.0, 10.0, 12.0],
+            [10.0, 10.0, 20.0],
+            [10.0, 10.0, 28.0],
+        ], dtype=np.float32)
+        # Track 2 crosses Track 0's prefix at (10,10,6); Track 3 crosses Track 0's suffix at (10,10,34).
+        track2 = np.stack([
+            np.full(11, 10.0),
+            np.arange(0, 22, 2, dtype=np.float32),
+            np.full(11, 6.0),
+        ], axis=1).astype(np.float32)
+        track3 = np.stack([
+            np.full(11, 10.0),
+            np.arange(0, 22, 2, dtype=np.float32),
+            np.full(11, 34.0),
+        ], axis=1).astype(np.float32)
+
+        tracks = [track0, track1, track2, track3]
+        families = ['horizontal', 'horizontal', 'vertical', 'vertical']
+        anchor = np.array([[10.0, 10.0, 20.0]], dtype=np.float64)
+        csr = _build_crossing_partner_csr(tracks, families)
+
+        prepared = prepare_main_phase_tracks(
+            tracks, anchor, exclusion_radius=7.0, device='cpu',
+            sampling_config={
+                'track_length_bin_weights': None,
+                'track_max_tortuosity': None,
+                'track_crossing_precompute_max': 4,
+                'track_max_track_crossing_per_step': 2,
+            },
+            track_families=families,
+            track_source_ids=csr['source_ids'],
+            track_graph=TrackGraph(csr),
+        )
+
+        # Track 0 splits into 2 runs (lengths 7, 7); Track 1 dropped; Track 2 & 3 intact (lengths 11, 11).
+        self.assertEqual(prepared['lengths'].tolist(), [7, 7, 11, 11])
+        np.testing.assert_allclose(
+            prepared['arclengths_cpu'], [12.0, 12.0, 20.0, 20.0], atol=1e-5)
+
+        # Resampling must NEVER place interpolated points inside the excluded radius-7 sphere.
+        resampled = _build_resampled_track_bundle(prepared, min_spacing=1.5, max_spacing=2.5)
+        pts = resampled['flat_zyx_cpu'].numpy()
+        dists = np.linalg.norm(pts - anchor[0], axis=1)
+        self.assertGreater(float(dists.min()), 7.0)
+
+        # Both crossings on Track 0's prefix (row 0 <-> row 2) and suffix (row 1 <-> row 3) survive!
+        if 'crossing_index_stats' in prepared:
+            self.assertEqual(int(prepared['crossing_index_stats']['directed_crossings']), 4)
+        else:
+            c = prepared['crossing_csr']
+            self.assertEqual(len(c['partners']), 4)
+            self.assertEqual(c['offsets'].tolist(), [0, 1, 2, 3, 4])
+            self.assertEqual(c['partners'].tolist(), [2, 3, 0, 1])
+
+
 if __name__ == '__main__':
     unittest.main()

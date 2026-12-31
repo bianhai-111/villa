@@ -419,12 +419,15 @@ class TrackGraph:
 
     def clipped_csr(
             self, selected_source_ids, input_offsets, surviving_rows,
-            old_point_to_new, output_offsets):
+            old_point_to_new, output_offsets,
+            old_point_to_output_row=None):
         """Restrict crossings and remap their endpoints after point clipping.
 
         ``old_point_to_new`` maps the selected tracks' original packed point
         rows to their rows in the compacted output, with ``-1`` for excluded
         points. ``surviving_rows`` maps compacted tracks back to selected rows.
+        When a track splits into multiple contiguous runs, ``old_point_to_output_row``
+        maps each original packed point to its compacted output track index.
         """
         input_offsets = np.asarray(input_offsets, dtype=np.int64)
         surviving_rows = np.asarray(surviving_rows, dtype=np.int64)
@@ -440,16 +443,15 @@ class TrackGraph:
             raise ValueError("output offsets are not parallel to surviving tracks")
         if old_point_to_new.shape != (int(input_offsets[-1]),):
             raise ValueError("point remap does not cover the selected tracks")
+        if old_point_to_output_row is not None:
+            old_point_to_output_row = np.asarray(old_point_to_output_row)
+            if old_point_to_output_row.dtype.kind != "i":
+                raise ValueError("point-to-row remap must have an integer dtype")
+            if old_point_to_output_row.shape != (int(input_offsets[-1]),):
+                raise ValueError("point-to-row remap does not cover the selected tracks")
 
         _, rows, partners, records = self._selected_records(
             selected_source_ids)
-        selected_to_output = np.full(
-            len(selected_source_ids), -1, dtype=np.int32)
-        selected_to_output[surviving_rows] = np.arange(
-            len(surviving_rows), dtype=np.int32)
-        output_rows = selected_to_output[rows]
-        output_partners = selected_to_output[partners]
-
         old_self_points = (
             input_offsets[rows] + self.self_local[records])
         old_partner_points = (
@@ -458,6 +460,21 @@ class TrackGraph:
             (old_self_points < input_offsets[rows + 1])
             & (old_partner_points < input_offsets[partners + 1])
         )
+        if old_point_to_output_row is not None:
+            output_rows = np.full(len(records), -1, dtype=np.int32)
+            output_partners = np.full(len(records), -1, dtype=np.int32)
+            output_rows[valid_bounds] = old_point_to_output_row[
+                old_self_points[valid_bounds]]
+            output_partners[valid_bounds] = old_point_to_output_row[
+                old_partner_points[valid_bounds]]
+        else:
+            selected_to_output = np.full(
+                len(selected_source_ids), -1, dtype=np.int32)
+            selected_to_output[surviving_rows] = np.arange(
+                len(surviving_rows), dtype=np.int32)
+            output_rows = selected_to_output[rows]
+            output_partners = selected_to_output[partners]
+
         mapped_self = np.full(len(records), -1, dtype=np.int64)
         mapped_partner = np.full(len(records), -1, dtype=np.int64)
         mapped_self[valid_bounds] = old_point_to_new[
@@ -479,6 +496,13 @@ class TrackGraph:
             mapped_self[keep] - output_offsets[output_rows])
         new_partner_local = (
             mapped_partner[keep] - output_offsets[output_partners])
+        if old_point_to_output_row is not None and len(output_rows) > 1:
+            order = np.argsort(output_rows, kind="stable")
+            output_rows = output_rows[order]
+            output_partners = output_partners[order]
+            records = records[order]
+            new_self_local = new_self_local[order]
+            new_partner_local = new_partner_local[order]
         return self._encode_csr(
             selected_source_ids[surviving_rows],
             output_rows,
