@@ -2444,5 +2444,168 @@ class ValidateLocalOutputTests(unittest.TestCase):
 			_validate_local_output(str(other), "s3://bucket/volume.zarr")
 
 
+class PredDtSlabEncodingTests(unittest.TestCase):
+	def test_compute_pred_dt_slab_uses_boolean_mask_for_outside_edt(self):
+		"""Regression test for #3069: ~m_gpu on uint8 turns 0/1 into 255/254 (all nonzero)."""
+		from scipy.ndimage import distance_transform_edt as scipy_edt
+
+		class _FakeArray(np.ndarray):
+			def get(self, out=None):
+				arr = np.asarray(self)
+				if out is not None:
+					out[...] = arr
+					return out
+				return arr.copy()
+
+		class _FakeEvent:
+			pass
+
+		class _FakeStream:
+			def __init__(self, non_blocking=True):
+				pass
+			def __enter__(self):
+				return self
+			def __exit__(self, exc_type, exc, tb):
+				return False
+			def record(self):
+				return _FakeEvent()
+			def wait_event(self, evt):
+				pass
+			def synchronize(self):
+				pass
+
+		class _FakeMemPool:
+			def free_all_blocks(self):
+				pass
+
+		class _FakeDevice:
+			mem_info = (8 * 2**20, 16 * 2**20)
+
+		class _FakeCuda:
+			Stream = _FakeStream
+			Device = _FakeDevice
+			@staticmethod
+			def get_current_stream():
+				return _FakeStream()
+
+		class _FakeCupy:
+			uint8 = np.uint8
+			bool_ = np.bool_
+			cuda = _FakeCuda
+			@staticmethod
+			def asarray(a, dtype=None):
+				return np.asarray(a, dtype=dtype).view(_FakeArray)
+			@staticmethod
+			def asnumpy(a):
+				return np.asarray(a)
+			@staticmethod
+			def clip(a, lo, hi):
+				return np.clip(a, lo, hi).view(_FakeArray)
+			@staticmethod
+			def round(a):
+				return np.round(a).view(_FakeArray)
+			@staticmethod
+			def where(cond, x, y):
+				return np.where(cond, x, y).view(_FakeArray)
+			@staticmethod
+			def get_default_memory_pool():
+				return _FakeMemPool()
+
+		class _FakeCnd:
+			@staticmethod
+			def distance_transform_edt(arr):
+				a = np.asarray(arr)
+				if np.all(a != 0):
+					# Matches CuPy's all-nonzero behavior: no zero seed -> saturated distance
+					return np.full(a.shape, 1e6, dtype=np.float32).view(_FakeArray)
+				return scipy_edt(a).astype(np.float32).view(_FakeArray)
+
+		with tempfile.TemporaryDirectory() as tmp:
+			root = Path(tmp)
+			shape = (32, 32, 32)
+			pred_path = root / "pred.zarr"
+			pred_arr = ZarrWriter.create(pred_path, shape=shape, chunks=(16, 16, 16), dtype="uint8", overwrite=True)
+			vol = np.zeros(shape, dtype=np.uint8)
+			vol[16, :, :] = 1  # single predicted sheet at z = 16
+			pred_arr[:] = vol
+
+			out_omezarr = root / "pred_dt.ome.zarr"
+			out_arr = ZarrWriter.create(out_omezarr / "0", shape=shape, chunks=(16, 16, 16), dtype="uint8", overwrite=True)
+
+			# Run reader/writer in threads with in-process bytearray shared memory for
+			# deterministic, cross-platform CI execution without altering production
+			# multiprocessing shutdown (#3195/#3196).
+			import queue as _queue
+			import multiprocessing.shared_memory as _shm_mod
+
+			_shm_store = {}
+
+			class _InMemShm:
+				def __init__(self, name=None, create=False, size=0):
+					if create:
+						self.name = name or f"test_shm_{len(_shm_store)}"
+						_shm_store[self.name] = bytearray(size)
+					else:
+						self.name = name
+					self.buf = memoryview(_shm_store[self.name])
+				def close(self):
+					pass
+				def unlink(self):
+					_shm_store.pop(self.name, None)
+
+			class _ThreadProcess(threading.Thread):
+				def __init__(self, target=None, args=(), kwargs=None):
+					super().__init__(target=target, args=args, kwargs=kwargs or {})
+
+			class _DrainWaitEvent:
+				def __init__(self):
+					self._ev = threading.Event()
+				def is_set(self):
+					return self._ev.is_set()
+				def set(self):
+					import time as _t
+					_t.sleep(0.15)
+					self._ev.set()
+
+			with (
+				mock.patch.object(preprocess_wrapper, "_HAS_CUPY", True),
+				mock.patch.object(preprocess_wrapper, "cp", _FakeCupy, create=True),
+				mock.patch.object(preprocess_wrapper, "cnd", _FakeCnd, create=True),
+				mock.patch.object(_shm_mod, "SharedMemory", _InMemShm),
+				mock.patch("multiprocessing.Process", _ThreadProcess),
+				mock.patch("multiprocessing.Queue", _queue.Queue),
+				mock.patch("multiprocessing.Event", _DrainWaitEvent),
+			):
+				preprocess_wrapper._compute_pred_dt_slab(
+					pred_zarr=open_zarr(str(pred_path)),
+					pred_path=str(pred_path),
+					output_level_arr=out_arr,
+					output_omezarr_path=str(out_omezarr),
+					output_level_key="0",
+					pred_z0=0, pred_z1=32,
+					pred_y0=0, pred_y1=32,
+					pred_x0=0, pred_x1=32,
+					out_z0=0, out_y0=0, out_x0=0,
+					scaledown=1,
+					overlap=8,
+					ome_chunk=16,
+					n_levels=1,
+					read_workers=1,
+				)
+
+			got = open_zarr(str(out_omezarr / "0"))[:]
+			# Reference: exact 2D _compute_pred_dt_channel boolean formula
+			binary = vol > 0
+			expected_outer = (128 - np.clip(np.round(scipy_edt(~binary)), 1, 48)).astype(np.uint8)
+			expected_inner = (127 + np.clip(np.round(scipy_edt(binary)), 1, 48)).astype(np.uint8)
+			expected = np.where(binary, expected_inner, expected_outer)
+
+			np.testing.assert_array_equal(got, expected)
+			self.assertEqual(int(got[16, 16, 16]), 128)
+			self.assertEqual(int(got[15, 16, 16]), 127)
+			self.assertEqual(int(got[14, 16, 16]), 126)
+			self.assertEqual(int(got[0, 16, 16]), 112)
+
+
 if __name__ == "__main__":
 	unittest.main()

@@ -648,11 +648,11 @@ def _edt_reader_proc(pred_path, work_list, overlap, pZ, pY, pX,
 		rx0 = max(0, cx0 - overlap)
 		rx1 = min(pX, cx1 + overlap)
 
-		binary = (pred[rz0:rz1, ry0:ry1, rx0:rx1] > 0).astype(np.uint8)
+		binary = pred[rz0:rz1, ry0:ry1, rx0:rx1] > 0
 		_t3 = time.monotonic()
 
 		sm = _shm2.SharedMemory(name=shm_in_names[slot])
-		buf = np.ndarray(shm_shapes[slot], dtype=np.uint8, buffer=sm.buf)
+		buf = np.ndarray(shm_shapes[slot], dtype=np.bool_, buffer=sm.buf)
 		ashp = binary.shape
 		buf[:ashp[0], :ashp[1], :ashp[2]] = binary
 		sm.close()
@@ -990,8 +990,8 @@ def _compute_pred_dt_slab(
 		with stream_h2d:
 			for slot, chunk_idx, ashp in batch_items:
 				sm = _shm.SharedMemory(name=shm_in_names[slot])
-				buf = np.ndarray(shm_shapes[slot], dtype=np.uint8, buffer=sm.buf)
-				gpu_binaries.append(cp.asarray(buf[:ashp[0], :ashp[1], :ashp[2]]))
+				buf = np.ndarray(shm_shapes[slot], dtype=np.bool_, buffer=sm.buf)
+				gpu_binaries.append(cp.asarray(buf[:ashp[0], :ashp[1], :ashp[2]], dtype=cp.bool_))
 				sm.close()
 		h2d_evt = stream_h2d.record()
 		_th2d = time.monotonic()
@@ -1000,12 +1000,13 @@ def _compute_pred_dt_slab(
 		gpu_results = []
 		cp.cuda.get_current_stream().wait_event(h2d_evt)
 		for m_gpu in gpu_binaries:
-			outer_dt = cnd.distance_transform_edt(~m_gpu)
-			inner_dt = cnd.distance_transform_edt(m_gpu)
+			m_bool = m_gpu.astype(cp.bool_, copy=False)
+			outer_dt = cnd.distance_transform_edt(~m_bool)
+			inner_dt = cnd.distance_transform_edt(m_bool)
 			outer_enc = (128 - cp.clip(cp.round(outer_dt), 1, _MAX_DT)).astype(cp.uint8)
 			inner_enc = (127 + cp.clip(cp.round(inner_dt), 1, _MAX_DT)).astype(cp.uint8)
-			gpu_results.append(cp.where(m_gpu, inner_enc, outer_enc))
-			del m_gpu, outer_dt, inner_dt, outer_enc, inner_enc
+			gpu_results.append(cp.where(m_bool, inner_enc, outer_enc))
+			del m_gpu, m_bool, outer_dt, inner_dt, outer_enc, inner_enc
 		del gpu_binaries
 		compute_evt = cp.cuda.get_current_stream().record()
 		_tedt = time.monotonic()
